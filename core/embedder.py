@@ -2,6 +2,8 @@
 Production-grade async embeddings with parallel processing.
 Uses OpenRouter API with text-embedding-3-small model.
 """
+import logging
+import os
 import openai
 from typing import List, Dict, Any, Optional, Callable
 import time
@@ -10,18 +12,54 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import json
 
+logger = logging.getLogger(__name__)
+
 # OpenRouter API configuration
-OPENAI_API_KEY = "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"
+API_KEY_NAME = "OPENROUTER_API_KEY"
 OPENAI_BASE_URL = "https://openrouter.ai/api/v1"
 EMBEDDING_MODEL = "openai/text-embedding-3-small"
 EMBEDDING_DIMS = 1536  # Dimension of text-embedding-3-small
+REQUEST_TIMEOUT_SECONDS = 90.0  # Large batches need a generous timeout
 
-# Initialize OpenAI client with appropriate timeout
-client = openai.OpenAI(
-    api_key=OPENAI_API_KEY,
-    base_url=OPENAI_BASE_URL,
-    timeout=90.0  # 90 second timeout for large batches
-)
+
+class EmbeddingConfigError(RuntimeError):
+    """Raised when the embeddings client cannot be configured."""
+
+
+_client: Optional[openai.OpenAI] = None
+
+
+def _get_api_key() -> str:
+    """Read the OpenRouter key from Streamlit secrets, then the environment."""
+    # Assumption: same lookup order as core.rag_engine.get_api_key, so one key
+    # configures both the LLM calls and the embeddings.
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets") and API_KEY_NAME in st.secrets:
+            return st.secrets[API_KEY_NAME]
+    except Exception:
+        # Streamlit is not installed or has no secrets file (tests, scripts).
+        pass
+    return os.environ.get(API_KEY_NAME, "")
+
+
+def get_client() -> openai.OpenAI:
+    """Return the shared embeddings client, creating it on first use."""
+    global _client
+    if _client is None:
+        api_key = _get_api_key()
+        if not api_key:
+            logger.error("%s is not set; embeddings are unavailable.", API_KEY_NAME)
+            raise EmbeddingConfigError(
+                f"{API_KEY_NAME} is not set. Add it to .streamlit/secrets.toml "
+                "or export it in the environment."
+            )
+        _client = openai.OpenAI(
+            api_key=api_key,
+            base_url=OPENAI_BASE_URL,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    return _client
 
 
 def truncate_text(text: str, max_chars: int = 8000) -> str:
@@ -49,7 +87,10 @@ def embed_batch_with_retry(
     """
     # Truncate long texts
     texts = [truncate_text(t) for t in texts]
-    
+
+    # Resolve the client outside the retry loop: a missing key is not retryable.
+    client = get_client()
+
     for attempt in range(max_retries):
         try:
             response = client.embeddings.create(
@@ -110,6 +151,8 @@ def embed_texts_sequential(
         try:
             embeddings = embed_batch_with_retry(batch, max_retries=3, retry_delay=1.0)
             all_embeddings.extend(embeddings)
+        except EmbeddingConfigError:
+            raise
         except Exception as e:
             print(f"Batch {i} failed: {e}")
             # Return zero vectors for failed batch
@@ -132,7 +175,8 @@ def embed_query(query: str) -> List[float]:
         Embedding vector
     """
     query = truncate_text(query)
-    
+    client = get_client()  # Raises EmbeddingConfigError if the key is missing.
+
     try:
         response = client.embeddings.create(
             model=EMBEDDING_MODEL,
